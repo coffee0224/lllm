@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lllm"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.5",
+    "flashinfer-python>=0.5.3",
+    "sgl_kernel>=0.3.17",
+    "transformers>=4.56",
+    "safetensors",
+    "tqdm",
+    "minisgl",
+]
+
+[tool.uv.sources]
+minisgl = { path = "./mini-sglang", editable = true }
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]
