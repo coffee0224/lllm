@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import torch
-from minisgl.utils import div_ceil
+from .utils import div_ceil
 
 
 class PageManager:

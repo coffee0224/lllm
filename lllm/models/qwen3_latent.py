@@ -3,22 +3,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
-from minisgl.core import get_global_ctx
-from minisgl.layers import (
-    BaseOP,
-    OPList,
-    ParallelLMHead,
-    RMSNormFused,
-    VocabParallelEmbedding,
-)
-from minisgl.utils import nvtx_annotate
 
-from minisgl.models.base import BaseLLMModel
-from minisgl.models.utils import GatedMLP as Qwen3MLP
-from minisgl.models.utils import RopeAttn as Qwen3Attn
+from lllm.core import get_global_ctx
+from lllm.layers import (
+    BaseOP,
+    Embedding,
+    LMHead,
+    OPList,
+    RMSNormFused,
+)
+from lllm.models.base import BaseLLMModel
+from lllm.models.utils import GatedMLP as Qwen3MLP
+from lllm.models.utils import RopeAttn as Qwen3Attn
+from lllm.utils import nvtx_annotate
 
 if TYPE_CHECKING:
-    from minisgl.models.config import ModelConfig
+    from lllm.config_models import ModelConfig
 
 
 class Qwen3DecoderLayer(BaseOP):
@@ -49,7 +49,7 @@ class Qwen3DecoderLayer(BaseOP):
 
 class Qwen3Model(BaseOP):
     def __init__(self, config: ModelConfig):
-        self.embed_tokens = VocabParallelEmbedding(
+        self.embed_tokens = Embedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
         )
@@ -83,7 +83,7 @@ class Qwen3Model(BaseOP):
 class Qwen3LatentForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
         self.model = Qwen3Model(config)
-        self.lm_head = ParallelLMHead(
+        self.lm_head = LMHead(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
             tie_word_embeddings=config.tie_word_embeddings,

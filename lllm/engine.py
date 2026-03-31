@@ -3,18 +3,17 @@ from __future__ import annotations
 import logging
 
 import torch
-from minisgl.distributed import set_tp_info
-from minisgl.kvcache import create_kvcache_pool
-from minisgl.layers import set_rope_device
-from minisgl.models import load_weight
-from minisgl.utils import torch_dtype
 
 from .attention import FlashInferBackend
 from .config import EngineConfig, SamplingParams
 from .core import Batch, Context, LatentReq, set_global_ctx
 from .graph import GraphRunner
 from .kvcache import PageManager
+from .kvcache_pool import create_kvcache_pool
+from .layers import set_rope_device
+from .models.weight import load_weight
 from .sampling import Sampler
+from .utils import load_tokenizer, torch_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +24,6 @@ def _align_up_32(n: int) -> int:
 
 class LatentEngine:
     def __init__(self, config: EngineConfig):
-        # Single GPU setup
-        try:
-            set_tp_info(rank=0, size=1)
-        except RuntimeError:
-            pass  # already set (e.g. in tests)
         self.device = torch.device("cuda:0")
         torch.cuda.set_device(self.device)
         torch.manual_seed(42)
@@ -37,19 +31,9 @@ class LatentEngine:
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
 
-        # Minimal distributed for minisgl compatibility
-        if not torch.distributed.is_initialized():
-            torch.distributed.init_process_group(
-                backend="gloo", rank=0, world_size=1, init_method="tcp://127.0.0.1:2333"
-            )
-
         # Context (placeholder page_table, replaced below)
         self.ctx = Context(page_table=torch.empty(0, device=self.device))
         set_global_ctx(self.ctx)
-        # Also set minisgl's global context — model layers use minisgl.core.get_global_ctx()
-        import minisgl.core as _minisgl_core
-
-        _minisgl_core._GLOBAL_CTX = self.ctx
 
         # ---- Model ----
         set_rope_device(self.device)
@@ -73,7 +57,7 @@ class LatentEngine:
         cache_per_page = (
             2  # key + value
             * model_config.head_dim
-            * model_config.num_kv_heads  # tp_size=1
+            * model_config.num_kv_heads
             * config.page_size
             * self.dtype.itemsize
             * model_config.num_layers
@@ -147,8 +131,6 @@ class LatentEngine:
         )
 
         # ---- Tokenizer ----
-        from minisgl.utils import load_tokenizer
-
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.config = config
@@ -412,4 +394,3 @@ class LatentEngine:
 
     def shutdown(self) -> None:
         self.graph_runner.destroy()
-        torch.distributed.destroy_process_group()

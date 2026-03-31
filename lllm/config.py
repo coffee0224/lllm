@@ -32,13 +32,13 @@ class EngineConfig:
 
     @cached_property
     def hf_config(self):
-        from minisgl.utils import cached_load_hf_config
+        from lllm.utils import cached_load_hf_config
 
         return cached_load_hf_config(self.model_path)
 
     @cached_property
     def model_config(self):
-        from minisgl.models import ModelConfig
+        from lllm.config_models import ModelConfig
 
         return ModelConfig.from_hf(self.hf_config)
 

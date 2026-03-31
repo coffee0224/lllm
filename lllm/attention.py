@@ -6,8 +6,6 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Dict, Literal
 
 import torch
-from minisgl.distributed import get_tp_info
-from minisgl.utils import div_even
 
 from .core import Batch, get_global_ctx
 
@@ -17,7 +15,7 @@ if TYPE_CHECKING:
         BatchPrefillWithPagedKVCacheWrapper,
         CUDAGraphBatchDecodeWithPagedKVCacheWrapper,
     )
-    from minisgl.models import ModelConfig
+    from .config_models import ModelConfig
 
 
 def _next_power_of_2(n: int) -> int:

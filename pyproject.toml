@@ -13,11 +13,10 @@ dependencies = [
     "transformers>=4.56",
     "safetensors",
     "tqdm",
-    "minisgl",
+    "huggingface_hub",
 ]
 
 [tool.uv.sources]
-minisgl = { path = "./mini-sglang", editable = true }
 
 [[tool.uv.index]]
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
