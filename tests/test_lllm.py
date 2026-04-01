@@ -494,3 +494,151 @@ class TestEndToEnd:
             f"Greedy not deterministic: {r1[0]['output_ids']} vs {r2[0]['output_ids']}"
         )
         print(f"[reproducibility] output_ids: {r1[0]['output_ids']}")
+
+
+# ================================================================== #
+#  Beam search unit tests — pure CPU
+# ================================================================== #
+
+
+class TestBeamHypothesis:
+    def test_beam_score_default_penalty(self):
+        from lllm.beam_search import BeamHypothesis
+
+        h = BeamHypothesis(tokens=[1, 2, 3], cum_logprob=-6.0)
+        assert h.beam_score(1.0) == -2.0  # -6.0 / 3
+
+    def test_beam_score_zero_penalty(self):
+        from lllm.beam_search import BeamHypothesis
+
+        h = BeamHypothesis(tokens=[1, 2, 3], cum_logprob=-6.0)
+        assert h.beam_score(0.0) == -6.0  # -6.0 / 1 (len^0)
+
+    def test_beam_score_high_penalty(self):
+        from lllm.beam_search import BeamHypothesis
+
+        h = BeamHypothesis(tokens=[1, 2, 3, 4], cum_logprob=-8.0)
+        assert h.beam_score(2.0) == -0.5  # -8.0 / 16
+
+
+class TestBeamSearchState:
+    def _make_state(self, beam_width=3, length_penalty=1.0):
+        from lllm.beam_search import BeamSearchState
+
+        return BeamSearchState(beam_width, length_penalty)
+
+    def test_init_from_logprobs(self):
+        state = self._make_state(beam_width=3)
+        log_probs = torch.tensor([-1.0, -2.0, -0.5, -3.0, -1.5])
+        tokens = state.init_from_logprobs(log_probs, eos_token_id=99)
+        assert len(state.active) == 3
+        assert tokens == [2, 0, 4]  # top-3 by log prob
+        assert all(h.finish_reason is None for h in state.active)
+
+    def test_init_with_eos(self):
+        state = self._make_state(beam_width=2)
+        log_probs = torch.tensor([-0.1, -5.0])  # token 0 is most likely
+        tokens = state.init_from_logprobs(log_probs, eos_token_id=0)
+        assert len(state.completed) == 1
+        assert state.completed[0].finish_reason == "EOS"
+        assert len(state.active) == 1
+        assert state.active[0].tokens == [1]
+
+    def test_select_from_decode_logprobs(self):
+        state = self._make_state(beam_width=2)
+        # Init: 2 beams with tokens [2, 0]
+        log_probs = torch.tensor([-1.0, -2.0, -0.5, -3.0, -1.5])
+        state.init_from_logprobs(log_probs, eos_token_id=99)
+
+        assert len(state.active) == 2
+        # active[0]: tokens=[2], cum_logprob=-0.5
+        # active[1]: tokens=[0], cum_logprob=-1.0
+
+        # Decode step: 2 active beams, vocab_size=5
+        decode_logprobs = torch.tensor([
+            [-0.1, -5.0, -5.0, -0.2, -5.0],  # beam 0: tokens 0,3 are best
+            [-5.0, -0.1, -5.0, -5.0, -0.2],   # beam 1: tokens 1,4 are best
+        ])
+        sel = state.select_from_decode_logprobs(decode_logprobs, eos_token_id=99, max_tokens=10)
+
+        # beam 0 (cum=-0.5) + token 0 (lp=-0.1) = -0.6
+        # beam 0 (cum=-0.5) + token 3 (lp=-0.2) = -0.7
+        # beam 1 (cum=-1.0) + token 1 (lp=-0.1) = -1.1
+        # beam 1 (cum=-1.0) + token 4 (lp=-0.2) = -1.2
+        # top-2: beam0→tok0 (-0.6), beam0→tok3 (-0.7)
+        assert len(sel.parent_indices) == 2
+        assert sel.parent_indices == [0, 0]
+        assert sel.selected_tokens == [0, 3]
+        assert state.active[0].tokens == [2, 0]
+        assert state.active[1].tokens == [2, 3]
+
+    def test_select_with_eos(self):
+        state = self._make_state(beam_width=2)
+        log_probs = torch.tensor([-1.0, -2.0, -0.5])
+        state.init_from_logprobs(log_probs, eos_token_id=99)
+
+        # Decode: beam 0 generates EOS
+        decode_logprobs = torch.tensor([
+            [-0.1, -5.0, -5.0],  # beam 0: token 0 best
+            [-5.0, -0.1, -5.0],  # beam 1: token 1 best
+        ])
+        sel = state.select_from_decode_logprobs(decode_logprobs, eos_token_id=0, max_tokens=10)
+        # beam 0 (cum=-0.5) + token 0 (EOS, lp=-0.1) → completed
+        # beam 1 (cum=-1.0) + token 1 (lp=-0.1) = -1.1
+        # top-2: only 1 non-EOS + 1 EOS
+        assert len(state.completed) == 1
+        assert state.completed[0].finish_reason == "EOS"
+        assert len(state.active) == 1
+
+    def test_all_finished(self):
+        state = self._make_state(beam_width=1)
+        log_probs = torch.tensor([-0.1, -5.0])
+        state.init_from_logprobs(log_probs, eos_token_id=0)
+        # beam 0 hits EOS immediately
+        if len(state.completed) > 0:
+            assert state.all_finished
+
+    def test_max_tokens_finish(self):
+        state = self._make_state(beam_width=1)
+        log_probs = torch.tensor([-0.5, -1.0])
+        state.init_from_logprobs(log_probs, eos_token_id=99)
+        assert len(state.active) == 1
+
+        # max_tokens=2 means 2 total tokens (1 init + 1 decode)
+        # So after init (1 token), max_tokens=2 means len(new_tokens)=2 triggers finish
+        decode_logprobs = torch.tensor([[-0.3, -2.0]])
+        sel = state.select_from_decode_logprobs(decode_logprobs, eos_token_id=99, max_tokens=2)
+        # new_tokens = [1] + [0] = [1, 0], len=2 >= max_tokens=2 → finish
+        assert len(state.completed) == 1
+        assert state.completed[0].finish_reason == "max_tokens"
+
+    def test_all_hypotheses_sorted(self):
+        state = self._make_state(beam_width=2, length_penalty=1.0)
+        log_probs = torch.tensor([-1.0, -0.5, -2.0])
+        state.init_from_logprobs(log_probs, eos_token_id=99)
+
+        sorted_h = state.all_hypotheses_sorted()
+        assert len(sorted_h) == 2
+        # beam with token 1 (lp=-0.5) should score higher than token 0 (lp=-1.0)
+        assert sorted_h[0].cum_logprob > sorted_h[1].cum_logprob
+
+
+class TestSamplingParamsBeamSearch:
+    def test_beam_search_enabled(self):
+        from lllm.config import SamplingParams
+
+        sp = SamplingParams(beam_width=3)
+        assert sp.is_beam_search
+
+    def test_beam_search_disabled(self):
+        from lllm.config import SamplingParams
+
+        sp = SamplingParams()
+        assert not sp.is_beam_search
+
+    def test_beam_search_defaults(self):
+        from lllm.config import SamplingParams
+
+        sp = SamplingParams()
+        assert sp.beam_width == 1
+        assert sp.length_penalty == 1.0

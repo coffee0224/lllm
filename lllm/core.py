@@ -8,6 +8,7 @@ import torch
 
 if TYPE_CHECKING:
     from .attention import FIMetadata
+    from .beam_search import BeamSearchState
 
 _global_ctx: Context | None = None
 
@@ -32,6 +33,7 @@ class LatentReq:
     device_len: int = 0
     max_device_len: int = 0
     finished: bool = False
+    beam_state: BeamSearchState | None = None
 
     def __post_init__(self):
         assert self.input_ids.is_cpu

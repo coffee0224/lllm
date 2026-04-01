@@ -38,3 +38,7 @@ class Sampler:
         if top_p < 1.0:
             return sampling.top_p_sampling_from_probs(probs, top_p)
         return sampling.sampling_from_probs(probs)
+
+    def log_softmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """Return log_softmax of logits. Used by beam search for log prob extraction."""
+        return torch.log_softmax(logits.float(), dim=-1)

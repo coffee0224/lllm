@@ -5,6 +5,7 @@ import logging
 import torch
 
 from .attention import FlashInferBackend
+from .beam_search import BeamSearchState
 from .config import EngineConfig, SamplingParams
 from .core import Batch, Context, LatentReq, set_global_ctx
 from .graph import GraphRunner
@@ -145,6 +146,9 @@ class LatentEngine:
         prompts: list[str] | list[list[int]],
         sampling_params: SamplingParams,
     ) -> list[dict]:
+        if sampling_params.is_beam_search:
+            return self._generate_beam(prompts, sampling_params)
+
         num_latent = sampling_params.num_latent_tokens
 
         # 1. Create requests
@@ -391,6 +395,225 @@ class LatentEngine:
             req.complete_one()
 
         return logits[: batch.size]
+
+    # ================================================================== #
+    #  Beam search
+    # ================================================================== #
+
+    @torch.inference_mode()
+    def _generate_beam(
+        self,
+        prompts: list[str] | list[list[int]],
+        sp: SamplingParams,
+    ) -> list[dict]:
+        beam_width = sp.beam_width
+
+        # 1. Create requests
+        reqs = self._create_requests(prompts, sp)
+
+        # 2. Prefill
+        hidden_states, logits = self._prefill(reqs)
+
+        # 3. Latent decode
+        for _ in range(sp.num_latent_tokens):
+            hidden_states, logits = self._latent_decode_step(reqs, hidden_states)
+
+        # 4. Initialize beams from prefill/latent logits
+        all_beam_reqs, beam_states, prompt_lens = self._init_beams(reqs, logits, sp)
+
+        # 5. Beam decode loop
+        while any(not state.all_finished for state in beam_states):
+            # Gather active beam reqs across all requests
+            active_beam_reqs = []
+            for beam_reqs in all_beam_reqs:
+                for req in beam_reqs:
+                    if not req.finished:
+                        active_beam_reqs.append(req)
+            if not active_beam_reqs:
+                break
+
+            dec_logits = self._decode_step(active_beam_reqs)
+            log_probs = self.sampler.log_softmax(dec_logits)
+
+            self._beam_step(
+                log_probs, active_beam_reqs, all_beam_reqs,
+                beam_states, prompt_lens, sp,
+            )
+
+        # 6. Collect results
+        results = self._collect_beam_results(beam_states)
+
+        # Cleanup
+        self.page_manager.reset()
+
+        return results
+
+    def _init_beams(
+        self,
+        reqs: list[LatentReq],
+        logits: torch.Tensor,
+        sp: SamplingParams,
+    ) -> tuple[list[list[LatentReq]], list[BeamSearchState], list[int]]:
+        """Initialize beam_width beam requests per original request.
+
+        Returns:
+            all_beam_reqs: list (num_prompts) of list (beam_width) of LatentReq
+            beam_states: list (num_prompts) of BeamSearchState
+            prompt_lens: list (num_prompts) of prompt lengths (including latent tokens)
+        """
+        beam_width = sp.beam_width
+        log_probs = self.sampler.log_softmax(logits)
+
+        all_beam_reqs = []
+        beam_states = []
+        prompt_lens = []
+
+        for i, req in enumerate(reqs):
+            # Create beam search state
+            state = BeamSearchState(beam_width, sp.length_penalty)
+            first_tokens = state.init_from_logprobs(log_probs[i], self.eos_token_id)
+            beam_states.append(state)
+
+            prompt_len = req.cached_len  # prompt_len + num_latent
+            prompt_lens.append(prompt_len)
+
+            # Original request's table_idx is used as source for KV sharing
+            orig_table_idx = req.table_idx
+
+            beam_reqs = []
+            for beam_idx in range(beam_width):
+                # Handle case where beam immediately hit EOS
+                if beam_idx < len(state.active):
+                    token = state.active[beam_idx].tokens[0]
+                else:
+                    # Completed at init (EOS on first token), use first token anyway
+                    token = first_tokens[min(beam_idx, len(first_tokens) - 1)]
+
+                new_table_idx = self.page_manager.allocate_table_idx()
+
+                # Share prompt KV pages (pointer copy)
+                self.page_table[new_table_idx, :prompt_len] = (
+                    self.page_table[orig_table_idx, :prompt_len].clone()
+                )
+
+                beam_req = LatentReq(
+                    uid=i * beam_width + beam_idx,
+                    input_ids=req.input_ids,
+                    table_idx=new_table_idx,
+                    cached_len=prompt_len,
+                    device_len=prompt_len + 1,
+                    max_device_len=prompt_len + sp.max_tokens,
+                )
+                beam_req.append_output(token)
+
+                # Mark as finished if beam completed at init
+                if beam_idx >= len(state.active):
+                    beam_req.finished = True
+
+                beam_reqs.append(beam_req)
+
+            all_beam_reqs.append(beam_reqs)
+
+        # Free original reqs' page table rows (no longer needed)
+        # They're still allocated but unused; bump allocator doesn't free
+        return all_beam_reqs, beam_states, prompt_lens
+
+    def _beam_step(
+        self,
+        log_probs: torch.Tensor,
+        active_beam_reqs: list[LatentReq],
+        all_beam_reqs: list[list[LatentReq]],
+        beam_states: list[BeamSearchState],
+        prompt_lens: list[int],
+        sp: SamplingParams,
+    ) -> None:
+        """One beam search step: selection + page table reordering."""
+        eos_id = self.eos_token_id
+        max_tokens = sp.max_tokens
+
+        # Split log_probs by original request
+        log_prob_offset = 0
+        for req_idx, (beam_reqs, state, prompt_len) in enumerate(
+            zip(all_beam_reqs, beam_states, prompt_lens)
+        ):
+            active_count = sum(1 for r in beam_reqs if not r.finished)
+            if active_count == 0:
+                continue
+
+            beam_log_probs = log_probs[log_prob_offset : log_prob_offset + active_count]
+            log_prob_offset += active_count
+
+            # Run beam selection
+            selection = state.select_from_decode_logprobs(beam_log_probs, eos_id, max_tokens)
+
+            # Map active beam indices to actual req indices
+            active_reqs = [r for r in beam_reqs if not r.finished]
+            surviving_count = len(selection.parent_indices)
+            surviving_reqs = []  # new active reqs after this step
+
+            for new_idx in range(surviving_count):
+                parent_idx = selection.parent_indices[new_idx]
+                token = selection.selected_tokens[new_idx]
+                parent_req = active_reqs[parent_idx]
+                new_req = active_reqs[new_idx]
+
+                # Update output_ids: copy parent's history + new token
+                new_req.output_ids = parent_req.output_ids + [token]
+
+                # Page table reordering: copy parent's decode pages to beam's row
+                if parent_idx != new_idx:
+                    self.page_table[new_req.table_idx, prompt_len:new_req.cached_len] = (
+                        self.page_table[parent_req.table_idx, prompt_len:parent_req.cached_len].clone()
+                    )
+
+                surviving_reqs.append(new_req)
+
+            # Mark pruned beams as finished (free their slots conceptually)
+            for idx in range(len(active_reqs)):
+                if idx not in set(selection.parent_indices[:surviving_count]):
+                    # This beam was pruned - mark finished
+                    pass  # Already handled by not being in surviving set
+
+            # Mark beams that weren't selected as finished
+            selected_set = set(range(surviving_count))
+            for idx, req in enumerate(active_reqs):
+                if idx not in selected_set and not req.finished:
+                    req.finished = True
+
+            # Mark newly completed beams from this step
+            # Beams that completed are already tracked in state.completed
+            # We need to also mark the surviving beams' reqs
+            for req in surviving_reqs:
+                pass  # These continue to be active
+
+            # Check if all beams are done
+            if state.all_finished:
+                for req in beam_reqs:
+                    req.finished = True
+
+    def _collect_beam_results(
+        self,
+        beam_states: list[BeamSearchState],
+    ) -> list[dict]:
+        """Collect beam search results for all requests."""
+        results = []
+        for state in beam_states:
+            sorted_hypos = state.all_hypotheses_sorted()
+            beams = []
+            for h in sorted_hypos:
+                beams.append({
+                    "text": self.tokenizer.decode(h.tokens),
+                    "output_ids": h.tokens,
+                    "score": h.beam_score(state.length_penalty),
+                    "finish_reason": h.finish_reason,
+                })
+            best = beams[0] if beams else {"text": "", "output_ids": [], "score": 0.0, "finish_reason": None}
+            results.append({
+                "text": best["text"],
+                "output_ids": best["output_ids"],
+                "beams": beams,
+            })
+        return results
 
     def shutdown(self) -> None:
         self.graph_runner.destroy()

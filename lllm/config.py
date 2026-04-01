@@ -13,6 +13,12 @@ class SamplingParams:
     top_p: float = 1.0
     max_tokens: int = 1024
     num_latent_tokens: int = 0
+    beam_width: int = 1
+    length_penalty: float = 1.0
+
+    @property
+    def is_beam_search(self) -> bool:
+        return self.beam_width > 1
 
     @property
     def is_greedy(self) -> bool:
