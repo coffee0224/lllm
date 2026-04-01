@@ -561,26 +561,32 @@ class LatentEngine:
             # Map active beam indices to actual req indices
             active_reqs = [r for r in beam_reqs if not r.finished]
             surviving_count = len(selection.parent_indices)
-            surviving_reqs = []  # new active reqs after this step
+
+            # Save original data BEFORE modification to avoid corruption
+            # when beam reordering causes later iterations to read already-
+            # overwritten output_ids or page table rows.
+            orig_output_ids = [req.output_ids[:] for req in active_reqs]
+            orig_page_data = [
+                self.page_table[
+                    req.table_idx, prompt_len : req.cached_len
+                ].clone()
+                for req in active_reqs
+            ]
 
             for new_idx in range(surviving_count):
                 parent_idx = selection.parent_indices[new_idx]
                 token = selection.selected_tokens[new_idx]
-                parent_req = active_reqs[parent_idx]
                 new_req = active_reqs[new_idx]
 
-                # Update output_ids: copy parent's history + new token
-                new_req.output_ids = parent_req.output_ids + [token]
+                # Update output_ids from saved original
+                new_req.output_ids = orig_output_ids[parent_idx] + [token]
 
                 # Page table reordering: copy parent's decode pages to beam's row
                 if parent_idx != new_idx:
-                    self.page_table[
+                    target = self.page_table[
                         new_req.table_idx, prompt_len : new_req.cached_len
-                    ] = self.page_table[
-                        parent_req.table_idx, prompt_len : parent_req.cached_len
-                    ].clone()
-
-                surviving_reqs.append(new_req)
+                    ]
+                    target.copy_(orig_page_data[parent_idx])
 
             # Mark pruned beams as finished (free their slots conceptually)
             for idx in range(len(active_reqs)):
@@ -596,9 +602,6 @@ class LatentEngine:
 
             # Mark newly completed beams from this step
             # Beams that completed are already tracked in state.completed
-            # We need to also mark the surviving beams' reqs
-            for req in surviving_reqs:
-                pass  # These continue to be active
 
             # Check if all beams are done
             if state.all_finished:
