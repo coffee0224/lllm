@@ -65,7 +65,8 @@ class LatentEngine:
         )
         available_memory = int(config.memory_ratio * free_before_model) - model_memory
         self.num_pages = max(1, available_memory // cache_per_page)
-        num_tokens = self.num_pages * config.page_size
+        self._dummy_page_id = self.num_pages * config.page_size
+        num_tokens = self._dummy_page_id
         logger.info(f"KV cache: {num_tokens} tokens, {self.num_pages} pages")
 
         self.ctx.kv_cache = self.kv_cache = create_kvcache_pool(
@@ -112,7 +113,7 @@ class LatentEngine:
             device_len=1,
             max_device_len=2,
         )
-        self.page_table[self.dummy_req.table_idx].fill_(num_tokens)  # dummy page
+        self.page_table[self.dummy_req.table_idx].fill_(self._dummy_page_id)  # dummy page
 
         # ---- CUDA graphs ----
         free_for_graphs = torch.cuda.mem_get_info(self.device)[0]
@@ -135,6 +136,11 @@ class LatentEngine:
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.config = config
+
+    def _reset_page_manager(self) -> None:
+        """Reset page manager and restore dummy req's page table row."""
+        self.page_manager.reset()
+        self.page_table[self.dummy_req.table_idx].fill_(self._dummy_page_id)
 
     # ================================================================== #
     #  Main inference entry
@@ -201,7 +207,7 @@ class LatentEngine:
             results.append({"text": text, "output_ids": req.output_ids})
 
         # Cleanup
-        self.page_manager.reset()
+        self._reset_page_manager()
 
         return results
 
@@ -436,15 +442,19 @@ class LatentEngine:
             log_probs = self.sampler.log_softmax(dec_logits)
 
             self._beam_step(
-                log_probs, active_beam_reqs, all_beam_reqs,
-                beam_states, prompt_lens, sp,
+                log_probs,
+                active_beam_reqs,
+                all_beam_reqs,
+                beam_states,
+                prompt_lens,
+                sp,
             )
 
         # 6. Collect results
         results = self._collect_beam_results(beam_states)
 
         # Cleanup
-        self.page_manager.reset()
+        self._reset_page_manager()
 
         return results
 
@@ -492,9 +502,9 @@ class LatentEngine:
                 new_table_idx = self.page_manager.allocate_table_idx()
 
                 # Share prompt KV pages (pointer copy)
-                self.page_table[new_table_idx, :prompt_len] = (
-                    self.page_table[orig_table_idx, :prompt_len].clone()
-                )
+                self.page_table[new_table_idx, :prompt_len] = self.page_table[
+                    orig_table_idx, :prompt_len
+                ].clone()
 
                 beam_req = LatentReq(
                     uid=i * beam_width + beam_idx,
@@ -544,7 +554,9 @@ class LatentEngine:
             log_prob_offset += active_count
 
             # Run beam selection
-            selection = state.select_from_decode_logprobs(beam_log_probs, eos_id, max_tokens)
+            selection = state.select_from_decode_logprobs(
+                beam_log_probs, eos_id, max_tokens
+            )
 
             # Map active beam indices to actual req indices
             active_reqs = [r for r in beam_reqs if not r.finished]
@@ -562,9 +574,11 @@ class LatentEngine:
 
                 # Page table reordering: copy parent's decode pages to beam's row
                 if parent_idx != new_idx:
-                    self.page_table[new_req.table_idx, prompt_len:new_req.cached_len] = (
-                        self.page_table[parent_req.table_idx, prompt_len:parent_req.cached_len].clone()
-                    )
+                    self.page_table[
+                        new_req.table_idx, prompt_len : new_req.cached_len
+                    ] = self.page_table[
+                        parent_req.table_idx, prompt_len : parent_req.cached_len
+                    ].clone()
 
                 surviving_reqs.append(new_req)
 
@@ -601,18 +615,26 @@ class LatentEngine:
             sorted_hypos = state.all_hypotheses_sorted()
             beams = []
             for h in sorted_hypos:
-                beams.append({
-                    "text": self.tokenizer.decode(h.tokens),
-                    "output_ids": h.tokens,
-                    "score": h.beam_score(state.length_penalty),
-                    "finish_reason": h.finish_reason,
-                })
-            best = beams[0] if beams else {"text": "", "output_ids": [], "score": 0.0, "finish_reason": None}
-            results.append({
-                "text": best["text"],
-                "output_ids": best["output_ids"],
-                "beams": beams,
-            })
+                beams.append(
+                    {
+                        "text": self.tokenizer.decode(h.tokens),
+                        "output_ids": h.tokens,
+                        "score": h.beam_score(state.length_penalty),
+                        "finish_reason": h.finish_reason,
+                    }
+                )
+            best = (
+                beams[0]
+                if beams
+                else {"text": "", "output_ids": [], "score": 0.0, "finish_reason": None}
+            )
+            results.append(
+                {
+                    "text": best["text"],
+                    "output_ids": best["output_ids"],
+                    "beams": beams,
+                }
+            )
         return results
 
     def shutdown(self) -> None:
