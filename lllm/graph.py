@@ -36,7 +36,9 @@ class GraphCaptureBuffer:
     ) -> GraphCaptureBuffer:
         return cls(
             input_ids=torch.zeros(max_bs, dtype=torch.int32, device=device),
-            input_embedding=torch.zeros(max_bs, hidden_size, dtype=dtype, device=device),
+            input_embedding=torch.zeros(
+                max_bs, hidden_size, dtype=dtype, device=device
+            ),
             out_loc=torch.zeros(max_bs, dtype=torch.int32, device=device),
             positions=torch.zeros(max_bs, dtype=torch.int32, device=device),
             logits=torch.empty(max_bs, vocab_size, dtype=torch.float32, device=device),
@@ -83,7 +85,9 @@ def _determine_cuda_graph_bs(
     if cuda_graph_max_bs < 1:
         return []
 
-    return [1, 2, 4] + list(range(8, cuda_graph_max_bs + 1, 8))
+    sizes = [bs for bs in [1, 2, 4] if bs <= cuda_graph_max_bs]
+    sizes += list(range(8, cuda_graph_max_bs + 1, 8))
+    return sizes
 
 
 def _mem_gb(size: int) -> str:
@@ -143,7 +147,9 @@ class GraphRunner:
         torch.cuda.reset_peak_memory_stats(self.device)
 
         logger.info(f"Capturing CUDA graphs with sizes: {self.graph_bs_list}")
-        logger.info(f"Free GPU memory before capture: {_mem_gb(torch.cuda.mem_get_info(self.device)[0])}")
+        logger.info(
+            f"Free GPU memory before capture: {_mem_gb(torch.cuda.mem_get_info(self.device)[0])}"
+        )
 
         self.buffer = GraphCaptureBuffer.init(
             self.max_graph_bs, vocab_size, hidden_size, dtype, self.device
@@ -194,10 +200,14 @@ class GraphRunner:
                     self.buffer.logits[:bs] = logits
             self.latent_graphs[bs] = graph_latent
 
-        logger.info(f"Free GPU memory after capture: {_mem_gb(torch.cuda.mem_get_info(self.device)[0])}")
+        logger.info(
+            f"Free GPU memory after capture: {_mem_gb(torch.cuda.mem_get_info(self.device)[0])}"
+        )
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
-        return (batch.is_decode or batch.is_latent_decode) and batch.size <= self.max_graph_bs
+        return (
+            batch.is_decode or batch.is_latent_decode
+        ) and batch.size <= self.max_graph_bs
 
     def replay_decode(self, batch: Batch) -> torch.Tensor:
         """Replay normal decode graph. Returns logits (batch_size, vocab_size)."""
@@ -207,7 +217,9 @@ class GraphRunner:
         self.decode_graphs[batch.padded_size].replay()
         return self.buffer.logits[: batch.size]
 
-    def replay_latent(self, batch: Batch, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def replay_latent(
+        self, batch: Batch, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Replay latent decode graph. Returns (hidden_states, logits)."""
         assert batch.padded_size in self.latent_graphs
         self.buffer.copy_from_latent(batch, hidden_states)

@@ -25,7 +25,7 @@ class EngineConfig:
     dtype: torch.dtype = torch.bfloat16
     max_running_req: int = 256
     page_size: int = 1
-    memory_ratio: float = 0.90
+    memory_ratio: float = 0.80
     cuda_graph_bs: list[int] | None = None
     cuda_graph_max_bs: int | None = None
     max_seq_len_override: int | None = None
