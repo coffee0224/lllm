@@ -32,6 +32,7 @@ class BenchResult:
     latent_ms: float  # total latent decode steps
     tpot_ms: float  # time per output token (decode phase)
     total_ms: float  # end-to-end
+    throughput: float  # output tokens / second (total generate)
 
 
 def _make_dummy_prompt(tokenizer, target_len: int) -> str:
@@ -125,6 +126,7 @@ def bench_one(
     tpot_ms = decode_total_ms / max(num_output_tokens - 1, 1)
 
     total_ms = prefill_ms + latent_ms + decode_total_ms
+    throughput = num_output_tokens / (total_ms / 1000)
 
     # Cleanup
     engine.page_manager.reset()
@@ -139,6 +141,7 @@ def bench_one(
         latent_ms=latent_ms,
         tpot_ms=tpot_ms,
         total_ms=total_ms,
+        throughput=throughput,
     )
 
 
@@ -150,7 +153,7 @@ def main():
     parser.add_argument("--prompt-len", type=int, nargs="+", default=[32, 128, 512])
     parser.add_argument("--num-latent", type=int, nargs="+", default=[0, 1, 2, 4])
     parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
-    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--warmup", type=int, default=1, help="Number of warmup runs")
     parser.add_argument(
         "--repeat", type=int, default=3, help="Number of timed runs (report median)"
@@ -210,7 +213,7 @@ def main():
     header = (
         f"{'Batch':>5} {'P_Len':>6} {'Latent':>6} | "
         f"{'TTFT(ms)':>9} {'Prefill':>9} {'LatDec':>9} | "
-        f"{'TPOT(ms)':>9} {'Tokens':>7} | {'Total(ms)':>10}"
+        f"{'TPOT(ms)':>9} {'Tokens':>7} | {'Total(ms)':>10} {'tok/s':>8}"
     )
     print(header)
     print("-" * len(header))
@@ -225,7 +228,7 @@ def main():
                 print(
                     f"{r.batch_size:>5} {r.prompt_len:>6} {r.num_latent:>6} | "
                     f"{r.ttft_ms:>9.2f} {r.prefill_ms:>9.2f} {r.latent_ms:>9.2f} | "
-                    f"{r.tpot_ms:>9.3f} {r.num_output_tokens:>7} | {r.total_ms:>10.2f}"
+                    f"{r.tpot_ms:>9.3f} {r.num_output_tokens:>7} | {r.total_ms:>10.2f} {r.throughput:>8.1f}"
                 )
             if len(group) > 1:
                 # Show overhead of latent vs non-latent for TTFT
