@@ -7,10 +7,13 @@ name = "lllm"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "pandas>=2.2",
+    "pyarrow>=18",
     "torch>=2.5",
     "flashinfer-python>=0.5.3",
     "sgl_kernel>=0.3.17",
     "transformers>=4.56",
+    "protobuf>=5",
     "safetensors",
     "tqdm",
     "huggingface_hub",
